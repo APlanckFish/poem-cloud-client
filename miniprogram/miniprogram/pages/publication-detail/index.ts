@@ -22,6 +22,7 @@ import {
   updatePublicationSettings,
 } from '../../services/community'
 import { ensureInstallation } from '../../services/installation'
+import { loadCreationPreferences } from '../../services/preferences'
 import {
   isTimelineSinglePageMode,
   trackPublicationShareOpen,
@@ -1293,7 +1294,7 @@ Page({
     })
   },
 
-  selectCoverSource(event: {
+  async selectCoverSource(event: {
     currentTarget: {
       dataset: {
         source?: PublicationCoverSource
@@ -1304,17 +1305,26 @@ Page({
     const source = event.currentTarget.dataset.source
     if (
       !source ||
-      source === this.data.coverSource ||
       this.data.isUpdatingSettings
     ) return
     if (source === 'POSTER' && !this.data.posterBackgroundReady) {
-      wx.showToast({ title: '海报背景尚未生成完成', icon: 'none' })
+      try {
+        const state = await loadCreationPreferences()
+        const posterEnabled = state.preference?.answers.autoGeneratePoster?.[0] !== 'false'
+        wx.showToast({
+          title: posterEnabled ? '海报背景尚未生成完成' : '未开启海报生成',
+          icon: 'none',
+        })
+      } catch (error) {
+        showErrorToast(error, { fallback: '海报生成设置读取失败，请重试' })
+      }
       return
     }
     if (source === 'MATERIAL' && !this.data.materialBackgroundReady) {
       wx.showToast({ title: '没有可用的原始素材背景', icon: 'none' })
       return
     }
+    if (source === this.data.coverSource) return
     void this.savePublicationSettings({
       creationJournalPublic: this.data.creationJournalPublic,
       coverSource: source,

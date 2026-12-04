@@ -470,16 +470,23 @@ export default function PublicationPage() {
     void savePublicationSettings({ creationJournalPublic: checked, coverSource })
   }
 
-  function selectCoverSource(source: 'MATERIAL' | 'POSTER') {
-    if (!publication || source === coverSource || isUpdatingSettings) return
+  async function selectCoverSource(source: 'MATERIAL' | 'POSTER') {
+    if (!publication || isUpdatingSettings) return
     if (source === 'POSTER' && !posterBackgroundReady) {
-      setToast('海报背景尚未生成完成')
+      try {
+        const state = await apiRequest<{ preference: { answers: Record<string, string[]> } | null }>('/creation-preferences')
+        const posterEnabled = state.preference?.answers.autoGeneratePoster?.[0] !== 'false'
+        setToast(posterEnabled ? '海报背景尚未生成完成' : '未开启海报生成')
+      } catch (error) {
+        setToast(error instanceof Error ? error.message : '海报生成设置读取失败，请重试')
+      }
       return
     }
     if (source === 'MATERIAL' && !materialBackgroundReady) {
       setToast('没有可用的原始素材背景')
       return
     }
+    if (source === coverSource) return
     void savePublicationSettings({ creationJournalPublic, coverSource: source })
   }
 
@@ -705,7 +712,7 @@ export default function PublicationPage() {
 
           {canManagePublication ? <div className="detail-display-settings">
             <label className="detail-setting-row"><span className="detail-setting-row__label poem-display">公开创作手记</span><input className="mp-switch detail-setting-row__switch" type="checkbox" checked={creationJournalPublic} disabled={isUpdatingSettings} onChange={(event) => toggleJournalVisibility(event.target.checked)} /></label>
-            <div className="detail-setting-row"><span className="detail-setting-row__label poem-display">卡片背景</span><span className="detail-cover-choice"><button className={`detail-cover-choice__item poem-display ${coverSource === 'MATERIAL' ? 'detail-cover-choice__item--active' : ''} ${!materialBackgroundReady ? 'detail-cover-choice__item--disabled' : ''}`} disabled={!materialBackgroundReady} onClick={() => selectCoverSource('MATERIAL')}>原始素材</button><button className={`detail-cover-choice__item poem-display ${coverSource === 'POSTER' ? 'detail-cover-choice__item--active' : ''} ${!posterBackgroundReady ? 'detail-cover-choice__item--disabled' : ''}`} disabled={!posterBackgroundReady} onClick={() => selectCoverSource('POSTER')}>海报图</button></span></div>
+            <div className="detail-setting-row"><span className="detail-setting-row__label poem-display">卡片背景</span><span className="detail-cover-choice"><button className={`detail-cover-choice__item poem-display ${coverSource === 'MATERIAL' ? 'detail-cover-choice__item--active' : ''} ${!materialBackgroundReady ? 'detail-cover-choice__item--disabled' : ''}`} disabled={!materialBackgroundReady} onClick={() => selectCoverSource('MATERIAL')}>原始素材</button><button className={`detail-cover-choice__item poem-display ${coverSource === 'POSTER' ? 'detail-cover-choice__item--active' : ''} ${!posterBackgroundReady ? 'detail-cover-choice__item--disabled' : ''}`} disabled={isUpdatingSettings} onClick={() => selectCoverSource('POSTER')}>海报图</button></span></div>
           </div> : null}
 
           <div className="detail-actions">

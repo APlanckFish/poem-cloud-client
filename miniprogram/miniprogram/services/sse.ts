@@ -84,7 +84,7 @@ class SseFrameParser {
   private buffer = ''
 
   push(text: string): SseEvent[] {
-    this.buffer += text.replace(/\r\n/g, '\n')
+    this.buffer = (this.buffer + text).replace(/\r\n/g, '\n')
     const events: SseEvent[] = []
     let boundary = this.buffer.indexOf('\n\n')
     while (boundary >= 0) {
@@ -123,10 +123,12 @@ export function openSseStream(options: OpenSseOptions): SseSubscription {
   const decoder = new Utf8ChunkDecoder()
   const parser = new SseFrameParser()
   let aborted = false
+  let failed = false
   let statusCode = 0
   let requestId: string | null = null
   const requestAccessToken = currentAccessToken()
   const reportStreamError = (error: ApiError): void => {
+    failed = true
     reportRealtimeError('client.sse.stream_failed', {
       ...errorLogFields(error),
       operation: 'creation_progress_stream',
@@ -177,7 +179,7 @@ export function openSseStream(options: OpenSseOptions): SseSubscription {
       }
     },
     complete() {
-      if (!aborted && statusCode >= 200 && statusCode < 300) {
+      if (!aborted && !failed && statusCode >= 200 && statusCode < 300) {
         options.onClosed?.()
       }
     },

@@ -16,6 +16,7 @@ import {
   getActiveCreationRun,
   getPendingCreation,
   loadCreationHistory,
+  loadCreationTimeline,
   loadCreationRunSnapshot,
   loadCreationRunSnapshotById,
   loadPoemTaxonomies,
@@ -263,6 +264,13 @@ Page({
 
   stream: null as SseSubscription | null,
   reconnectCount: 0,
+  reconnectTimer: null as ReturnType<typeof setTimeout> | null,
+  connectionVersion: 0,
+  lastPublicSeq: 0,
+  unloaded: false,
+  hidden: false,
+  restoredHistory: false,
+  runDoneReceived: false,
   typingTimer: null as ReturnType<typeof setTimeout> | null,
   poemEraseTimer: null as ReturnType<typeof setTimeout> | null,
   pendingPoemPreview: null as PendingPoemPreview | null,
@@ -321,7 +329,28 @@ Page({
     void this.restoreDurableTimeline(activeRun)
   },
 
+  onHide() {
+    this.hidden = true
+    this.stopReconnect()
+    this.stream?.abort()
+    this.stopQueuePolling()
+  },
+
+  onShow() {
+    if (!this.hidden) return
+    this.hidden = false
+    const active = this.data.activeRun
+    if (!active || this.data.isReplayMode || this.data.finished) return
+    if (this.data.isFailed && this.data.failureAction === 'RECREATE') return
+    this.reconnectCount = 0
+    this.setData({ isFailed: false })
+    if (this.restoredHistory) void this.recoverFromSnapshot()
+    else void this.restoreDurableTimeline(active)
+  },
+
   onUnload() {
+    this.unloaded = true
+    this.stopReconnect()
     if (!this.data.isReplayMode) requestCreationReset()
     this.stream?.abort()
     this.stream = null
@@ -333,18 +362,42 @@ Page({
     this.stopGenerationProgress()
   },
 
+  stopReconnect() {
+    this.connectionVersion += 1
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = null
+  },
+
   connectStream() {
     const active = this.data.activeRun
-    if (!active || this.data.finished) return
+    if (!active || this.unloaded || this.hidden || this.data.finished || this.data.isFailed) return
+    this.stopReconnect()
+    const version = this.connectionVersion
     this.stream?.abort()
     this.stream = openSseStream({
       path: active.eventsUrl,
       cursor: active.lastEventId,
-      onEvent: (event) => this.handleStreamEvent(event),
-      onError: (error) => this.handleStreamError(error),
+      onEvent: (event) => {
+        if (version !== this.connectionVersion) return
+        const seq = Number(event.data.seq)
+        if (Number.isInteger(seq) && seq > 0) {
+          if (seq <= this.lastPublicSeq) return
+          if (seq > this.lastPublicSeq + 1) {
+            void this.recoverFromSnapshot()
+            return
+          }
+          this.lastPublicSeq = seq
+        }
+        this.reconnectCount = 0
+        if (event.event === 'run.done') this.runDoneReceived = true
+        this.handleStreamEvent(event)
+      },
+      onError: (error) => {
+        if (version === this.connectionVersion) this.handleStreamError(error)
+      },
       onClosed: () => {
-        if (!this.data.finished && !this.data.coreReady && !this.data.isFailed) {
-          void this.recoverFromSnapshot()
+        if (version === this.connectionVersion && !this.runDoneReceived && !this.data.isFailed) {
+          this.handleStreamError(new Error('进度连接已断开'))
         }
       },
     })
@@ -395,11 +448,13 @@ Page({
     }
     try {
       const snapshot = await loadCreationRunSnapshot(active)
+      if (this.unloaded || this.hidden || this.data.activeRun?.runId !== active.runId || this.data.coreReady || this.data.finished) return
       this.applyQueueStatus(snapshot.queue)
       if (!snapshot.queue) return
     } catch {
       // The live stream remains authoritative when a queue-position refresh briefly fails.
     }
+    if (this.unloaded || this.hidden || this.data.activeRun?.runId !== active.runId) return
     this.stopQueuePolling()
     this.queuePollingTimer = setTimeout(() => {
       this.queuePollingTimer = null
@@ -408,14 +463,30 @@ Page({
   },
 
   async restoreDurableTimeline(active: ActiveCreationRun) {
+    const version = this.connectionVersion
     try {
       const history = await loadCreationHistory(active.runId)
+      if (version !== this.connectionVersion || this.unloaded || this.hidden || this.data.activeRun?.runId !== active.runId) return
+      this.restoredHistory = true
+      let completedPoem: PoemResult | null = null
       const animateCurrentRun = !this.data.openedFromDraft && active.lastEventId === '0-0'
       this.resetCreationHistory()
       this.isApplyingHistoricalEvents = true
       try {
         for (const entry of history) {
+          if (entry.snapshot.generationId === active.runId && history.length > 1) {
+            this.clearPoemErase()
+            this.clearTypingTimer()
+            this.receivedPoemContent = ''
+            this.validationMarks = []
+            this.setData({ poemTitle: '', poemContent: '', poemDisplayRuns: [], isFailed: false })
+          }
           for (const event of entry.events) {
+            if (entry.snapshot.generationId === active.runId) {
+              this.lastPublicSeq = event.seq
+              if (event.event === 'run.done') this.runDoneReceived = true
+              if (event.event === 'poem.completed') completedPoem = event.data as unknown as PoemResult
+            }
             const data = { ...event.data, seq: event.seq }
             if (
               animateCurrentRun
@@ -436,7 +507,7 @@ Page({
         if (latest.lastEventId && latest.lastEventId !== active.lastEventId) {
           const resumedActive = { ...active, lastEventId: latest.lastEventId }
           this.setData({ activeRun: resumedActive })
-          updateActiveCreationCursor(latest.lastEventId)
+          updateActiveCreationCursor(active.runId, latest.lastEventId)
         }
         if (
           latest.coreStatus === 'QUEUED'
@@ -446,15 +517,17 @@ Page({
           this.ensureRevision(latest.generationId, latest.input.instruction, 'waiting')
         }
         this.restoreSnapshotInsights(latest)
-        if (
-          latest.coreStatus === 'SUCCEEDED'
-          && latest.result
-          && !(animateCurrentRun && (
-            this.isPresentingPoemEvent || this.poemPresentationQueue.length > 0
-          ))
-        ) {
-          this.restoreCompletedSnapshot(latest.result)
-        } else if (latest.coreStatus === 'FAILED' || latest.coreStatus === 'CANCELED') {
+        const result = latest.result ?? completedPoem
+        // A worker may commit the poem and exit before publishing poem.completed.
+        // If the timeline already ended after the snapshot was read, fetch the result again.
+        if (this.runDoneReceived && !result && !this.data.isFailed && version === this.connectionVersion) {
+          await this.recoverFromSnapshot()
+          return
+        }
+        const queuedCompletion = this.poemPresentationQueue.some((item: PoemPresentationEvent) => item.event === 'core.done')
+        if (result && !(animateCurrentRun && (queuedCompletion || this.coreConfirmed))) {
+          this.restoreCompletedSnapshot(result, latest.posterStatus !== 'GENERATING' || this.runDoneReceived)
+        } else if (['FAILED', 'CANCELED', 'REJECTED'].includes(latest.coreStatus)) {
           this.setData({
             isFailed: true,
             failureAction: 'RECREATE',
@@ -465,8 +538,9 @@ Page({
     } catch {
       // Redis remains available for a live run if durable history cannot be loaded temporarily.
     }
-    if (this.data.finished) clearActiveCreationRun()
-    if (!this.data.finished && !this.data.coreReady) this.connectStream()
+    if (version !== this.connectionVersion || this.unloaded || this.hidden || this.data.activeRun?.runId !== active.runId) return
+    if (this.data.finished) clearActiveCreationRun(active.runId)
+    if (!this.data.finished && !this.runDoneReceived && !this.data.isFailed) this.connectStream()
   },
 
   async openCreationReplay(runId: string, editableDraft = false) {
@@ -477,6 +551,7 @@ Page({
     })
     try {
       const snapshot = await loadCreationRunSnapshotById(runId)
+      if (this.unloaded) return
       if (!snapshot.input.preferences) {
         throw new Error('这次创作缺少可回放的偏好数据')
       }
@@ -500,6 +575,10 @@ Page({
         poemCategoryLabel: categoryLabel(active),
       })
       void this.resolveTunePatternLabel(active.preferences.tunePatternCode)
+      if (editableDraft && !['SUCCEEDED', 'FAILED', 'REJECTED', 'CANCELED'].includes(snapshot.coreStatus)) {
+        await this.restoreDurableTimeline(active)
+        return
+      }
       if (editableDraft && snapshot.coreStatus === 'SUCCEEDED' && snapshot.result) {
         const stored = getPendingCreation()
         const creation: PendingCreation =
@@ -530,6 +609,7 @@ Page({
         return
       }
       const history = await loadCreationHistory(runId)
+      if (this.unloaded || this.data.activeRun?.runId !== runId) return
       this.resetCreationHistory()
       this.isApplyingHistoricalEvents = true
       try {
@@ -573,6 +653,7 @@ Page({
         streamMessage: '完整创作过程已展开',
       })
     } catch (error) {
+      if (this.unloaded) return
       this.setData({
         isFailed: true,
         streamMessage: errorMessage(error),
@@ -1013,6 +1094,7 @@ Page({
       || event === 'validation.completed'
       || event === 'poem.completed'
       || event === 'core.done'
+      || event === 'run.done'
       || (event === 'poem.reset' && data.reason === 'VALIDATION_REWRITE')
       || (event === 'poem.progress' && String(data.text || '').trim().startsWith('审校 ·'))
   },
@@ -1176,10 +1258,11 @@ Page({
       if (activeRun) {
         const updated = { ...activeRun, lastEventId: event.id }
         this.setData({ activeRun: updated })
-        updateActiveCreationCursor(event.id)
+        updateActiveCreationCursor(activeRun.runId, event.id)
       }
     }
 
+    if (event.event === 'heartbeat') return
     const data = event.data
     if (
       !this.isDispatchingPoemEvent
@@ -1389,6 +1472,11 @@ Page({
         this.startGenerationProgress('WRITING', attempt)
         return
       }
+      if (attempt > 1) {
+        this.enqueueTypedCreationTrace(message)
+        this.startGenerationProgress('WRITING', attempt)
+        return
+      }
       this.clearPoemErase()
       this.clearTypingTimer()
       this.finalPoemContent = ''
@@ -1448,10 +1536,14 @@ Page({
       return
     }
     if (event.event === 'run.done') {
-      if (this.isApplyingHistoricalEvents) return
+      if (this.isApplyingHistoricalEvents && !this.isDispatchingPoemEvent) return
+      if (data.coreStatus === 'SUCCEEDED' && !this.data.creation && !this.data.coreReady) {
+        void this.recoverFromSnapshot()
+        return
+      }
       this.setData({ finished: true })
       if (!this.data.isReplayMode && !this.isApplyingHistoricalEvents) {
-        clearActiveCreationRun()
+        clearActiveCreationRun(this.data.activeRun?.runId)
         requestCreationReset()
       }
       return
@@ -1543,7 +1635,11 @@ Page({
     })
   },
 
-  restoreCompletedSnapshot(result: PoemResult) {
+  restoreCompletedSnapshot(result: PoemResult, finished = true) {
+    this.clearPoemPresentation()
+    this.clearPoemErase()
+    this.clearTypingTimer()
+    this.clearTraceTyping()
     this.prepareResult(result)
     this.clearTypingTimer()
     const content = stripPoemLeadingWhitespace(result.content || '')
@@ -1561,7 +1657,7 @@ Page({
       poemDisplayRuns: buildPoemDisplayRuns(content, this.validationMarks),
       isTyping: false,
       coreReady: true,
-      finished: true,
+      finished,
       streamMessage: '诗词创作与审校已经完成',
       steps: this.data.steps.map((step): CreatingStep => ({
         ...step,
@@ -1613,89 +1709,75 @@ Page({
 
   async recoverFromSnapshot() {
     const active = this.data.activeRun
-    if (!active || this.data.finished || this.data.coreReady) return
+    if (!active || this.unloaded || this.hidden || this.data.finished) return
+    this.stopReconnect()
+    this.stream?.abort()
+    const version = this.connectionVersion
     try {
       const snapshot = await loadCreationRunSnapshot(active)
-      const recoveredTrace = Array.isArray(snapshot.materialAnalysis?.publicNarrative)
-        ? snapshot.materialAnalysis.publicNarrative
-            .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
-            .map((item) => item.trim())
-            .slice(-30)
-        : []
-      for (const trace of recoveredTrace) {
-        this.appendStageTrace('MATERIAL_ANALYSIS', trace)
-      }
-      const recoveredSymbols = Array.isArray(snapshot.materialAnalysis?.symbols)
-        ? snapshot.materialAnalysis.symbols.filter(
-            (item): item is string => typeof item === 'string' && Boolean(item.trim()),
-          )
-        : []
-      for (const [index, symbol] of recoveredSymbols.slice(0, 12).entries()) {
-        this.appendStageTrace('POETIC_RETRIEVAL', `意象 ${index + 1} · ${symbol.trim()}`)
-      }
-      const recoveredMood = Array.isArray(snapshot.materialAnalysis?.mood)
-        ? snapshot.materialAnalysis.mood.filter(
-            (item): item is string => typeof item === 'string' && Boolean(item.trim()),
-          )
-        : []
-      if (recoveredMood.length > 0) {
-        this.appendStageTrace(
-          'POETIC_RETRIEVAL',
-          `情绪底色 · ${recoveredMood.slice(0, 5).join('、')}`,
-        )
+      if (version !== this.connectionVersion) return
+      this.restoreSnapshotInsights(snapshot)
+      const terminal = ['SUCCEEDED', 'FAILED', 'CANCELED', 'REJECTED'].includes(snapshot.coreStatus)
+      // Capture the snapshot cursor before reading the timeline, then deduplicate
+      // the overlap when opening SSE. A terminal snapshot also works without Redis.
+      const events = await loadCreationTimeline(active.runId, this.lastPublicSeq).catch(error => {
+        if (!terminal) throw error
+        return []
+      })
+      if (version !== this.connectionVersion) return
+      this.isApplyingHistoricalEvents = terminal
+      try {
+        for (const event of events) {
+          if (event.seq <= this.lastPublicSeq) continue
+          this.lastPublicSeq = event.seq
+          if (event.event === 'run.done') this.runDoneReceived = true
+          this.handleStreamEvent({ id: '', event: event.event, data: { ...event.data, seq: event.seq } })
+        }
+      } finally {
+        this.isApplyingHistoricalEvents = false
       }
       if (snapshot.coreStatus === 'SUCCEEDED' && snapshot.result) {
-        this.prepareResult(snapshot.result)
+        const finished = this.runDoneReceived || snapshot.posterStatus !== 'GENERATING'
+        if (!this.data.coreReady) this.restoreCompletedSnapshot(snapshot.result, finished)
+        else this.setData({ finished })
+        if (finished) {
+          clearActiveCreationRun(active.runId)
+          return
+        }
+      } else if (terminal) {
+        this.clearPoemPresentation()
+        this.clearPoemErase()
         this.clearTypingTimer()
-        const content = stripPoemLeadingWhitespace(snapshot.result.content)
-        this.finalPoemContent = content
-        this.receivedPoemContent = content
-        this.validationMarks = snapshot.result.validation?.marks ?? []
-        this.coreConfirmed = true
-        const steps = this.data.steps.map((step): CreatingStep => ({
-          ...step,
-          state: 'done',
-          detail: '已完成',
-        }))
-        this.setData({
-          steps,
-          coreReady: true,
-          streamMessage: '诗词创作与审校已经完成',
-          poemTitle: snapshot.result.title || '无题',
-          poemContent: content,
-          poemDisplayRuns: buildPoemDisplayRuns(content, this.validationMarks),
-        })
-        this.appendStageTrace('POEM_GENERATION', '诗词创作与审校已经完成')
-        return
-      }
-      if (snapshot.coreStatus === 'FAILED' || snapshot.coreStatus === 'CANCELED') {
         this.setData({
           isFailed: true,
+          isTyping: false,
           failureAction: 'RECREATE',
           streamMessage: snapshot.error?.message || '本次创作没有完成',
         })
         return
       }
-      if (this.reconnectCount < 3) {
-        this.reconnectCount += 1
-        setTimeout(() => this.connectStream(), 700)
-      } else {
-        this.setData({ isFailed: true, streamMessage: '进度连接已断开，可点击重试' })
-      }
+      if (version !== this.connectionVersion || this.data.finished || this.runDoneReceived) return
+      this.setData({ activeRun: { ...active, lastEventId: snapshot.lastEventId } })
+      updateActiveCreationCursor(active.runId, snapshot.lastEventId)
+      this.connectStream()
     } catch (error) {
-      this.handleStreamError(error)
+      if (version === this.connectionVersion) this.handleStreamError(error)
     }
   },
 
   handleStreamError(error: unknown) {
-    if (this.data.finished || this.data.coreReady) return
+    if (this.unloaded || this.hidden || this.data.finished) return
+    this.stopReconnect()
+    this.stream?.abort()
     if (this.reconnectCount < 3) {
       this.reconnectCount += 1
-      this.setData({ streamMessage: '连接波动，正在恢复创作进度…' })
-      setTimeout(() => void this.recoverFromSnapshot(), 700)
+      if (!this.data.coreReady) this.setData({ streamMessage: '连接波动，正在恢复创作进度…' })
+      this.reconnectTimer = setTimeout(() => void this.recoverFromSnapshot(), 700)
       return
     }
-    this.setData({ isFailed: true, streamMessage: errorMessage(error) })
+    if (!this.data.coreReady) {
+      this.setData({ isFailed: true, failureAction: 'RECONNECT', streamMessage: errorMessage(error) })
+    }
   },
 
   handleRetry() {
@@ -2148,7 +2230,13 @@ Page({
         baseGenerationId: active.runId,
         ...(instruction ? { instruction } : {}),
       })
+      if (this.unloaded) return true
+      this.stopReconnect()
       this.stream?.abort()
+      this.clearPoemPresentation()
+      this.lastPublicSeq = 0
+      this.runDoneReceived = false
+      this.restoredHistory = true
       this.clearTypingTimer()
       this.clearPoemErase()
       this.clearTraceTyping()

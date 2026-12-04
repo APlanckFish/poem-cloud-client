@@ -301,13 +301,14 @@ export function getActiveCreationRun(): ActiveCreationRun | null {
     : null
 }
 
-export function updateActiveCreationCursor(lastEventId: string): void {
+export function updateActiveCreationCursor(runId: string, lastEventId: string): void {
   const active = getActiveCreationRun()
-  if (!active) return
+  if (!active || active.runId !== runId) return
   wx.setStorageSync(STORAGE_KEYS.activeCreationRun, { ...active, lastEventId })
 }
 
-export function clearActiveCreationRun(): void {
+export function clearActiveCreationRun(runId?: string): void {
+  if (runId && getActiveCreationRun()?.runId !== runId) return
   wx.removeStorageSync(STORAGE_KEYS.activeCreationRun)
 }
 
@@ -361,9 +362,8 @@ export function loadCreationRunSnapshotById(runId: string): Promise<CreationRunS
   })
 }
 
-export async function loadCreationTimeline(runId: string): Promise<CreationTimelineEvent[]> {
+export async function loadCreationTimeline(runId: string, afterSeq = 0): Promise<CreationTimelineEvent[]> {
   const events: CreationTimelineEvent[] = []
-  let afterSeq = 0
   while (true) {
     const response = await request<CreationTimelineResponse>({
       path: `/creation-runs/${encodeURIComponent(runId)}/timeline?afterSeq=${afterSeq}&limit=500`,
@@ -380,10 +380,18 @@ export async function loadCreationHistory(runId: string): Promise<CreationHistor
   let currentId: string | null = runId
   while (currentId && newestFirst.length < 20 && !visited.has(currentId)) {
     visited.add(currentId)
-    const snapshot = await loadCreationRunSnapshotById(currentId)
-    const events = await loadCreationTimeline(currentId)
-    newestFirst.push({ snapshot, events })
-    currentId = snapshot.baseGenerationId
+    try {
+      const snapshot = await loadCreationRunSnapshotById(currentId)
+      const events = await loadCreationTimeline(currentId).catch(error => {
+        if (['SUCCEEDED', 'FAILED', 'CANCELED', 'REJECTED'].includes(snapshot.coreStatus)) return []
+        throw error
+      })
+      newestFirst.push({ snapshot, events })
+      currentId = snapshot.baseGenerationId
+    } catch (error) {
+      if (newestFirst.length === 0) throw error
+      break
+    }
   }
   return newestFirst.reverse()
 }

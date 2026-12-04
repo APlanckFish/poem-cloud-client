@@ -4,6 +4,7 @@
   "description": "诗云微信小程序",
   "private": true,
   "scripts": {
+    "test:resume": "tsx --test scripts/creation-resume.test.cjs",
     "typecheck": "tsc --noEmit",
     "mp:preview": "tsx scripts/preview.ts",
     "mp:upload": "tsx scripts/upload.ts"
